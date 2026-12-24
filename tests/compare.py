@@ -133,6 +133,56 @@ def option_cases():
     yield (["-i", "text", "out"],)
 
 
+def revert_cases():
+    """Dumps made by the original, intact and damaged, turned back into bytes."""
+    dumps = []
+    for name in ("empty", "one", "text", "all_bytes", "zero_runs", "random"):
+        for flags in ([], ["-c", "7"], ["-g", "1", "-u"], ["-a"], ["-b"],
+                      ["-b", "-c", "3"], ["-p"], ["-p", "-c", "0"], ["-o", "64"]):
+            dump = run(ORIGINAL, flags + [name])[1]
+            style = [f for f in flags if f in ("-b", "-p")]
+            if "-c" in flags:
+                style += flags[flags.index("-c"):][:2]
+            dumps.append((["-r"] + style, dump))
+    for args, dump in dumps:
+        yield (args, dump)
+        yield (args + ["-", "out"], dump)
+        # Patching must leave the bytes that the dump does not mention.
+        yield (args + ["-", "out"], dump[: len(dump) // 2], b"#" * 1500)
+
+    # Damage the data columns only: a damaged offset could ask for a huge file.
+    for _ in range(150):
+        args, dump = RNG.choice(dumps)
+        lines = dump.splitlines(keepends=True)
+        for _ in range(RNG.randint(1, 6)):
+            if lines:
+                i = RNG.randrange(len(lines))
+                line = bytearray(lines[i])
+                if len(line) > 14:
+                    at = RNG.randrange(10, len(line) - 2)
+                    line[at : at + RNG.randint(0, 2)] = RNG.choice(
+                        (b" ", b"  ", b"zz", b"g", b"f", b"0", b"1", b"\t", b"\r"))
+                    lines[i] = bytes(line)
+        yield (args + ["-", "out"], b"".join(lines))
+
+    sample = b"00000000: 6162 6364  abcd\n00000010: 6566  ef\n"
+    for args, dump in (
+        (["-r", "-s", "16"], sample), (["-r", "-s", "-0"], sample),
+        (["-r", "-s", "-1"], sample),
+        (["-r"], sample[27:] + sample[:27]),  # offsets out of order
+        (["-r", "-c", "1"], sample), (["-r", "-u"], sample),
+        (["-r"], b"no hex here, just prose\n"), (["-r"], b"0: 6"), (["-r"], b"0"),
+        (["-r"], b"  # note\n  4: 41 42\n"), (["-r", "-p"], b"4 1\n4\n2"),
+        (["-r"], b"0e\n41 42\n43 44\n"),  # newline straight after an offset
+        (["-r", "-p"], b"41zz42\n43"), (["-r", "-p"], b"41z42\n43"),
+        (["-r", "-b"], b"0: 01000001 0100001\n1: 01000010"),
+        (["-r", "-i"], sample), (["-r", "-e"], sample), (["-r", "-b", "-i"], sample),
+    ):
+        yield (args, dump)
+        yield (args + ["-", "out"], dump)
+        yield (args + ["-", "out"], dump, b"existing content of the file")
+
+
 def check_unsupported():
     for args in (["-E"], ["-R", "always"], ["-R", "never"], ["-t", "-i"]):
         status, stdout, _, complained = run(PORT, args + ["text"])
@@ -141,7 +191,7 @@ def check_unsupported():
 
 
 SUITES = {"styles": style_cases, "layout": layout_cases, "mixed": mixed_cases,
-          "options": option_cases}
+          "options": option_cases, "revert": revert_cases}
 
 
 def main():
@@ -153,6 +203,8 @@ def main():
 
 def run_suite(suite):
     cases = list(SUITES[suite]())
+    if len(cases) < 100:
+        raise SystemExit(f"{suite}: only {len(cases)} cases were generated")
     with ThreadPoolExecutor(4) as pool:
         failures = [f for f in pool.map(compare, cases) if f]
     if suite == "options":

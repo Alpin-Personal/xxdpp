@@ -6,6 +6,7 @@
 #include "failure.h"
 #include "file.h"
 #include "options.h"
+#include "revert.h"
 
 namespace {
 
@@ -23,9 +24,18 @@ std::string program_name(const char* path) {
 }
 
 void run(const Options& options) {
-    File input = File::open_input(options.input, Mode::binary);
-    File output = File::open_output(options.output, Mode::text, true);
-    dump(options, input, output);
+    // The dump side is text and the data side is binary. Reverting keeps an
+    // existing output file so that it can be patched.
+    const bool reverting = options.revert;
+    File input = File::open_input(options.input,
+                                  reverting ? Mode::text : Mode::binary);
+    File output = File::open_output(
+        options.output, reverting ? Mode::binary : Mode::text, !reverting);
+    if (reverting) {
+        revert(options, input, output);
+    } else {
+        dump(options, input, output);
+    }
     output.close();
     input.close();
 }

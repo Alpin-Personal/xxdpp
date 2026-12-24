@@ -11,7 +11,8 @@ add_executable(xxdpp
   src/dump.cpp
   src/file.cpp
   src/main.cpp
-  src/options.cpp)
+  src/options.cpp
+  src/revert.cpp)
 if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
   target_compile_options(xxdpp PRIVATE /W4 /EHsc)
 else()
@@ -36,7 +37,7 @@ endif()
 
 enable_testing()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-foreach(suite styles layout mixed options)
+foreach(suite styles layout mixed options revert)
   add_test(NAME ${suite} COMMAND Python3::Interpreter
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare.py ${suite}
     $<TARGET_FILE:xxd_original> $<TARGET_FILE:xxdpp>)
