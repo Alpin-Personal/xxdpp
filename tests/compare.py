@@ -1,0 +1,167 @@
+"""Runs the original xxd and the port on the same inputs and compares them.
+
+usage: compare.py SUITE ORIGINAL PORT
+
+Standard output, exit status and any output file must be identical. Standard
+error is only checked for being empty or not, since program names differ.
+"""
+import itertools
+import os
+import random
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ORIGINAL, PORT = (os.path.abspath(p) for p in sys.argv[2:4])
+RNG = random.Random(20261223)  # fixed seed: failures are reproducible
+
+INPUTS = {
+    "empty": b"",
+    "one": b"A",
+    "text": b"The quick brown fox\njumps over\tthe lazy dog.\r\n\x1a after",
+    "all_bytes": bytes(range(256)),
+    "zeros": bytes(16 * 9),
+    "zero_runs": b"".join(bytes(16 * n) + b"x" * 16 for n in range(1, 6)),
+    "zeros_partial": b"a" * 16 + bytes(16 * 5 + 3),
+    "random": RNG.randbytes(1000),
+}
+
+STYLES = ([], ["-p"], ["-b"], ["-i"], ["-e"], ["-b", "-i"])
+
+
+def run(tool, args, data=None, existing=None):
+    if "out" not in args:
+        return execute(tool, args, data, SHARED)
+    # Cases that write a file get their own directory.
+    with tempfile.TemporaryDirectory() as work:
+        write_inputs(work)
+        if existing is not None:
+            Path(work, "out").write_bytes(existing)
+        return execute(tool, args, data, work)
+
+
+def execute(tool, args, data, work):
+    command = [tool, *args]
+    options = {"cwd": work, "capture_output": True, "timeout": 30}
+    # Seeking on a Windows pipe depends on how much has arrived, so the original
+    # itself is not repeatable there. Use a file for those cases.
+    if os.name == "nt" and data and any(a.startswith("-s") for a in args):
+        with tempfile.TemporaryFile() as stdin:
+            stdin.write(data)
+            stdin.seek(0)
+            result = subprocess.run(command, stdin=stdin, **options)
+    else:
+        result = subprocess.run(command, input=data or b"", **options)
+    out = Path(work, "out")
+    written = out.read_bytes() if out.exists() else None
+    return (result.returncode, result.stdout, written, bool(result.stderr))
+
+
+def write_inputs(directory):
+    for name, content in INPUTS.items():
+        Path(directory, name).write_bytes(content)
+
+
+def compare(case):
+    args = case[0]
+    expected, actual = run(ORIGINAL, *case), run(PORT, *case)
+    if expected == actual:
+        return None
+    return f"{args}\n  original: {str(expected)[:600]}\n  port:     {str(actual)[:600]}"
+
+
+def style_cases():
+    extras = ([], ["-u"], ["-a"], ["-d", "-o", "100"], ["-l", "20"],
+              ["-s", "5"], ["-s", "-7"])
+    for name, style, extra in itertools.product(INPUTS, STYLES, extras):
+        yield (style + extra + [name],)
+
+
+def layout_cases():
+    # Column and group arithmetic, including groups wider than the line.
+    for style in (["-b"], ["-e"], []):
+        for cols, group in itertools.product((1, 3, 7, 16, 255, 256),
+                                             (0, 1, 2, 3, 4, 8, 300)):
+            yield (style + ["-c", str(cols), "-g", str(group), "random"],)
+    for cols in ("0", "1", "13", "1000"):
+        for style in ("-p", "-i"):
+            yield ([style, "-c", cols, "random"],)
+
+
+def mixed_cases():
+    for _ in range(150):
+        args = list(RNG.choice(STYLES))
+        for option, values in (("-c", (1, 2, 5, 8, 20, 64)), ("-g", (1, 2, 4, 8)),
+                               ("-l", (0, 1, 17, 500)), ("-s", (0, 3, 100, "-9")),
+                               ("-o", (1, 0xFFFF, "-1"))):
+            if RNG.random() < 0.5:
+                args += [option, str(RNG.choice(values))]
+        args += [flag for flag in ("-a", "-u", "-d") if RNG.random() < 0.3]
+        yield (args + [RNG.choice(list(INPUTS))],)
+
+
+def option_cases():
+    for args in (
+        # spellings
+        ["-c8"], ["-cols", "8"], ["--cols", "8"], ["-c", "0x8"], ["-c", "010"],
+        ["-g1"], ["-group", "1"], ["-l5"], ["-len", "5"], ["--len", "5"],
+        ["-s3"], ["-s-3"], ["-s+3"], ["-skip", "3"], ["-seek", "3"], ["-s", "+3"],
+        ["-s", "+-3"], ["-s", "-0"], ["-s", " 3"], ["-s", "x"], ["-o5"], ["-o-5"],
+        ["-offset", "5"], ["-o", "+5"], ["-o", "-5"], ["-o", "+-5"],
+        ["-o", "99999999999999999999999"], ["-l", "-5"], ["-l", "junk"],
+        ["-postscript"], ["-plain"], ["--plain"], ["-bits"], ["-include"],
+        ["-uppercase"], ["-a", "-a"], ["-autoskip"], ["-c", "4", "-c", "9"],
+        # C output names
+        ["-i", "-C"], ["-i", "-capitalize"], ["-i", "-n", "my-name"],
+        ["-i", "-n", "9lives"], ["-i", "-nshort"], ["-i", "-name", "x", "-C"],
+        ["-i", "-n", ""], ["-i", "-u"],
+        # errors
+        ["-h"], ["-z"], ["--unknown"], ["-c", "-1"], ["-c", "257"], ["-pc-1"],
+        ["-e", "-g", "3"], ["-p", "-b"], ["-e", "-i"], ["-p", "-b", "-i"],
+        ["-s", "5000"], ["-s", "-5000"],
+    ):
+        yield (args + ["text"],)
+        yield (args, INPUTS["text"])  # from standard input
+    for args in (["-c"], ["-g"], ["-l"], ["-o"], ["-s"], ["-n"], ["missing"],
+                 [""], ["text", "out", "extra"], ["-v"], ["--", "text"],
+                 ["--", "-c"], ["-", "out"], ["text", "-"], ["text", "no/dir"],
+                 ["-i", "-"], ["-i", "--", "text"]):
+        yield (args, b"standard input")
+    yield (["text", "out"], None, b"longer existing content" * 100)
+    yield (["-i", "text", "out"],)
+
+
+def check_unsupported():
+    for args in (["-E"], ["-R", "always"], ["-R", "never"], ["-t", "-i"]):
+        status, stdout, _, complained = run(PORT, args + ["text"])
+        if status != 1 or stdout or not complained:
+            yield f"{args}: unsupported option was not rejected"
+
+
+SUITES = {"styles": style_cases, "layout": layout_cases, "mixed": mixed_cases,
+          "options": option_cases}
+
+
+def main():
+    global SHARED
+    with tempfile.TemporaryDirectory() as SHARED:
+        write_inputs(SHARED)
+        return run_suite(sys.argv[1])
+
+
+def run_suite(suite):
+    cases = list(SUITES[suite]())
+    with ThreadPoolExecutor(4) as pool:
+        failures = [f for f in pool.map(compare, cases) if f]
+    if suite == "options":
+        failures += check_unsupported()
+    for failure in failures[:20]:
+        print("MISMATCH", failure)
+    print(f"{suite}: {len(cases)} cases, {len(failures)} failures")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
